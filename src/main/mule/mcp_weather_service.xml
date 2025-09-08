@@ -4,17 +4,15 @@
     xmlns="http://www.mulesoft.org/schema/mule/core"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xmlns:http="http://www.mulesoft.org/schema/mule/http" 
-    xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp" 
     xsi:schemaLocation="
         http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
         http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
-        http://www.mulesoft.org/schema/mule/mcp http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
         http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
 
     <!-- Global Elements -->
     <configuration-properties file="mule-app.properties"/>
-        <!-- Global Elements Section -->
- 	<global-property name="openweather.api.key" value="${openweather.api.key}"/>
+    <global-property name="openweather.api.key" value="${openweather.api.key}"/>
+    
     <!-- OpenWeather HTTP Configuration -->
     <http:request-config name="OpenWeather_Configuration">
         <http:request-connection host="api.openweathermap.org" protocol="HTTPS" port="443"/>
@@ -22,33 +20,144 @@
 
     <!-- HTTP Listener Configuration -->
     <http:listener-config name="MCP_HTTP_Listener_config">
-        <http:listener-connection host="0.0.0.0" port="8082"/>
+        <http:listener-connection host="0.0.0.0" port="${http.port}"/>
     </http:listener-config>
 
-    <!-- MCP Server Configuration -->
+    <!-- MCP Server Flow -->
+    <flow name="mcp-server-flow">
+        <http:listener config-ref="MCP_HTTP_Listener_config" path="/mcp"/>
+        <logger level="INFO" message="Received MCP request: #[payload]"/>
+        
+        <!-- Parse the incoming JSON-RPC request -->
+        <set-variable variableName="mcpRequest" value="#[{ id: payload.id, method: payload.method, params: payload.params }]"/>
+        
+        <!-- Route based on the method -->
+        <choice>
+            <when expression="#[vars.mcpRequest.method == 'initialize']">
+                <!-- Initialize response -->
+                <set-payload value="#[{
+                    jsonrpc: '2.0',
+                    id: vars.mcpRequest.id,
+                    result: {
+                        capabilities: {
+                            tools: true,
+                            prompts: false,
+                            resources: false,
+                            streaming: false
+                        },
+                        serverInfo: {
+                            name: p('mcp.server.name'),
+                            version: '1.0.0'
+                        }
+                    }
+                }]"/>
+            </when>
+            <when expression="#[vars.mcpRequest.method == 'tools/list']">
+                <!-- List available tools -->
+                <set-payload value="#[{
+                    jsonrpc: '2.0',
+                    id: vars.mcpRequest.id,
+                    result: {
+                        tools: [
+                            {
+                                name: 'get-weather-by-zip',
+                                description: 'Fetch weather data by zip code and country.',
+                                inputSchema: {
+                                    type: 'object',
+                                    properties: {
+                                        zip: { type: 'string' },
+                                        country: { type: 'string', default: 'us' }
+                                    },
+                                    required: ['zip']
+                                }
+                            }
+                        ]
+                    }
+                }]"/>
+            </when>
+            <when expression="#[vars.mcpRequest.method == 'tools/call' and vars.mcpRequest.params.name == 'get-weather-by-zip']">
+                <!-- Call the get-weather-by-zip tool -->
+                <set-variable variableName="zip" value="#[vars.mcpRequest.params.arguments.zip]"/>
+                <set-variable variableName="country" value="#[vars.mcpRequest.params.arguments.country default 'us']"/>
+                
+                <!-- OpenWeather API Request -->
+                <http:request method="GET" 
+                              config-ref="OpenWeather_Configuration" 
+                              path="/data/2.5/weather/">
+                    <http:query-params><![CDATA[#[output application/java
+---
+{
+	zip : vars.zip as String ++ ',' ++ vars.country as String,
+	appid : p('openweather.api.key')
+}]]]></http:query-params>
+                </http:request>
+                
+                <!-- Transform Weather Data -->
+                <set-variable variableName="weatherData" value="#[{
+                    'location': payload.name,
+                    'zip': vars.zip,
+                    'country': vars.country,
+                    'temperature': payload.main.temp,
+                    'feels_like': payload.main.feels_like,
+                    'description': payload.weather[0].description,
+                    'humidity': payload.main.humidity,
+                    'wind_speed': payload.wind.speed,
+                    'wind_direction': payload.wind.deg
+                }]"/>
+                
+                <!-- Format MCP response -->
+                <set-payload value="#[{
+                    jsonrpc: '2.0',
+                    id: vars.mcpRequest.id,
+                    result: {
+                        content: [
+                            {
+                                type: 'json',
+                                json: vars.weatherData
+                            }
+                        ],
+                        isError: false
+                    }
+                }]"/>
+            </when>
+            <otherwise>
+                <!-- Method not implemented or unknown tool -->
+                <set-payload value="#[{
+                    jsonrpc: '2.0',
+                    id: vars.mcpRequest.id,
+                    error: {
+                        code: -32601,
+                        message: 'Method not implemented or unknown tool'
+                    }
+                }]"/>
+            </otherwise>
+        </choice>
+        
+        <logger level="INFO" message="MCP response: #[payload]"/>
+    </flow>
 
-    <!-- Weather Data Retrieval Flow -->
-	<flow name="weather-data-retrieval-flow">
+    <!-- Weather Data Retrieval Flow (Legacy) -->
+    <flow name="weather-data-retrieval-flow">
         <!-- HTTP Listener to simulate tool invocation -->
         <http:listener config-ref="MCP_HTTP_Listener_config" path="/weather"/>
         
         <!-- Log Incoming Payload -->
-		<logger level="INFO" message="Received payload: #[payload]"/>
+        <logger level="INFO" message="Received payload: #[payload]"/>
         
         <!-- Prepare OpenWeather API Request -->
         <set-variable variableName="zip" value="#[attributes.queryParams.zip]"/>
         <set-variable variableName="country" value="#[attributes.queryParams.country]"/>
         
         <!-- OpenWeather API Request -->
-		<logger level="INFO" doc:name="Logger" doc:id="d861e469-d087-48a8-b800-c981dffea50a" message="#[payload]"/>
-		<http:request method="GET" 
+        <logger level="INFO" doc:name="Logger" doc:id="d861e469-d087-48a8-b800-c981dffea50a" message="#[payload]"/>
+        <http:request method="GET" 
                       config-ref="OpenWeather_Configuration" 
                       path="/data/2.5/weather/">
             <http:query-params><![CDATA[#[output application/java
 ---
 {
 	zip : vars.zip as String ++ ',' ++ vars.country as String,
-	appid : "8c1dd98738c94a3ebc6c821421c0365c"
+	appid : p('openweather.api.key')
 }]]]></http:query-params>
         </http:request>
         
@@ -75,7 +184,4 @@ output application/json
         <!-- Log Transformed Data -->
         <logger level="INFO" message="Transformed Weather Data: #[payload]"/>
     </flow>
-
-    
-<!-- MCP tool configuration REMOVED FROM LOCAL PROJECT, THIS IS CONFIGURED IN ANYPOINT MANAGER AT THE MCP SERVER INSTANCE LEVEL -->
 </mule>

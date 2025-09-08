@@ -3,11 +3,13 @@
     xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
     xmlns="http://www.mulesoft.org/schema/mule/core"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-    xmlns:http="http://www.mulesoft.org/schema/mule/http" 
+    xmlns:http="http://www.mulesoft.org/schema/mule/http"
+    xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
     xsi:schemaLocation="
         http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
         http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
-        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/mcp http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd">
 
     <!-- Global Elements -->
     <configuration-properties file="mule-app.properties"/>
@@ -22,63 +24,46 @@
     <http:listener-config name="MCP_HTTP_Listener_config">
         <http:listener-connection host="0.0.0.0" port="${http.port}"/>
     </http:listener-config>
+    
+    <!-- MCP Server Configuration -->
+    <mcp:server-config name="MCP_Server_Config" doc:name="MCP Server Config"
+                   serverName="${mcp.server.name}"
+                   serverVersion="1.0.0">
+        <mcp:sse-server-connection listenerConfig="MCP_HTTP_Listener_config"
+                             sseEndpointPath="/mcp/sse"
+                             messagesPath="/mcp/message"/>
+    </mcp:server-config>
 
     <!-- MCP Server Flow -->
     <flow name="mcp-server-flow">
-        <http:listener config-ref="MCP_HTTP_Listener_config" path="/mcp"/>
-        <logger level="INFO" message="Received MCP request: #[payload]"/>
+        <mcp:tool-listener 
+            name="get-weather-by-zip"
+            config-ref="MCP_Server_Config" 
+            doc:name="MCP Tool Listener">
+            <mcp:description><![CDATA[Fetch weather data by zip code and country.]]></mcp:description>
+            <mcp:parameters-schema><![CDATA[
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "zip": { "type": "string", "description": "Zip code" },
+                    "country": { "type": "string", "description": "Country code", "default": "us" }
+                },
+                "required": ["zip"]
+            }
+            ]]></mcp:parameters-schema>
+            <mcp:responses>
+                <mcp:text-tool-response-content text="#[write(payload, 'application/json')]"/>
+            </mcp:responses>
+        </mcp:tool-listener>
+        <logger level="INFO" message="Received MCP request for tool: #[attributes.toolName]"/>
         
-        <!-- Parse the incoming JSON-RPC request -->
-        <set-variable variableName="mcpRequest" value="#[{ id: payload.id, method: payload.method, params: payload.params }]"/>
-        
-        <!-- Route based on the method -->
+        <!-- Process the MCP tool request -->
         <choice>
-            <when expression="#[vars.mcpRequest.method == 'initialize']">
-                <!-- Initialize response -->
-                <set-payload value="#[{
-                    jsonrpc: '2.0',
-                    id: vars.mcpRequest.id,
-                    result: {
-                        capabilities: {
-                            tools: true,
-                            prompts: false,
-                            resources: false,
-                            streaming: false
-                        },
-                        serverInfo: {
-                            name: p('mcp.server.name'),
-                            version: '1.0.0'
-                        }
-                    }
-                }]"/>
-            </when>
-            <when expression="#[vars.mcpRequest.method == 'tools/list']">
-                <!-- List available tools -->
-                <set-payload value="#[{
-                    jsonrpc: '2.0',
-                    id: vars.mcpRequest.id,
-                    result: {
-                        tools: [
-                            {
-                                name: 'get-weather-by-zip',
-                                description: 'Fetch weather data by zip code and country.',
-                                inputSchema: {
-                                    type: 'object',
-                                    properties: {
-                                        zip: { type: 'string' },
-                                        country: { type: 'string', default: 'us' }
-                                    },
-                                    required: ['zip']
-                                }
-                            }
-                        ]
-                    }
-                }]"/>
-            </when>
-            <when expression="#[vars.mcpRequest.method == 'tools/call' and vars.mcpRequest.params.name == 'get-weather-by-zip']">
-                <!-- Call the get-weather-by-zip tool -->
-                <set-variable variableName="zip" value="#[vars.mcpRequest.params.arguments.zip]"/>
-                <set-variable variableName="country" value="#[vars.mcpRequest.params.arguments.country default 'us']"/>
+            <when expression="#[attributes.toolName == 'get-weather-by-zip']">
+                <!-- Extract arguments from MCP request -->
+                <set-variable variableName="zip" value="#[payload.zip]"/>
+                <set-variable variableName="country" value="#[payload.country default 'us']"/>
                 
                 <!-- OpenWeather API Request -->
                 <http:request method="GET" 
@@ -93,7 +78,7 @@
                 </http:request>
                 
                 <!-- Transform Weather Data -->
-                <set-variable variableName="weatherData" value="#[{
+                <set-payload value="#[{
                     'location': payload.name,
                     'zip': vars.zip,
                     'country': vars.country,
@@ -105,31 +90,12 @@
                     'wind_direction': payload.wind.deg
                 }]"/>
                 
-                <!-- Format MCP response -->
-                <set-payload value="#[{
-                    jsonrpc: '2.0',
-                    id: vars.mcpRequest.id,
-                    result: {
-                        content: [
-                            {
-                                type: 'json',
-                                json: vars.weatherData
-                            }
-                        ],
-                        isError: false
-                    }
-                }]"/>
+                <!-- No need for explicit MCP response as it's handled by the tool-listener configuration -->
             </when>
             <otherwise>
-                <!-- Method not implemented or unknown tool -->
-                <set-payload value="#[{
-                    jsonrpc: '2.0',
-                    id: vars.mcpRequest.id,
-                    error: {
-                        code: -32601,
-                        message: 'Method not implemented or unknown tool'
-                    }
-                }]"/>
+                <!-- Tool not found or not allowed -->
+                <set-payload value="#[{ error: 'Tool not found or not allowed' }]"/>
+                <!-- No need for explicit MCP response as it's handled by the tool-listener configuration -->
             </otherwise>
         </choice>
         
